@@ -1,0 +1,14 @@
+README.md
+pyproject.toml
+minddp/__init__.py
+minddp/__main__.py
+minddp/comm.py
+minddp/config.py
+minddp/data.py
+minddp/train.py
+minddp.egg-info/PKG-INFO
+minddp.egg-info/SOURCES.txt
+minddp.egg-info/dependency_links.txt
+minddp.egg-info/requires.txt
+minddp.egg-info/top_level.txt
+tests/test_minddp.py
