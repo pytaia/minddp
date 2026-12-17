@@ -9,15 +9,7 @@ import torch.multiprocessing as mp
 
 from .comm import broadcast_parameters, max_divergence, sync_gradients
 from .data import epoch_batches, make_dataset, shard
-
-
-def make_model(cfg, features, device):
-    torch.manual_seed(cfg.seed + 1)
-    return torch.nn.Linear(features, 1).to(device=device, dtype=cfg.dtype)
-
-
-def sse(model, x, y):
-    return ((model(x) - y) ** 2).sum()
+from .models import loss_sum, make_model
 
 
 def sgd_step(params, lr):
@@ -39,10 +31,10 @@ def train_single(cfg):
     for epoch in range(cfg.epochs):
         for idx in epoch_batches(cfg, len(x), epoch):
             idx = idx.to(cfg.device)
-            (sse(model, x[idx], y[idx]) / len(idx)).backward()
+            (loss_sum(cfg, model, x[idx], y[idx]) / len(idx)).backward()
             sgd_step(params, cfg.lr)
         with torch.no_grad():
-            losses.append((sse(model, x, y) / len(x)).item())
+            losses.append((loss_sum(cfg, model, x, y) / len(x)).item())
     return {"state": snapshot(model), "losses": losses}
 
 
@@ -63,11 +55,11 @@ def _worker(rank, world, cfg, init, queue):
         for epoch in range(cfg.epochs):
             for idx in epoch_batches(cfg, len(x), epoch):
                 local = shard(idx, rank, world).to(device)
-                (sse(model, x[local], y[local]) / len(idx)).backward()
+                (loss_sum(cfg, model, x[local], y[local]) / len(idx)).backward()
                 sync_gradients(params, cfg.sync)
                 sgd_step(params, cfg.lr)
             with torch.no_grad():
-                total = sse(model, x[own], y[own])
+                total = loss_sum(cfg, model, x[own], y[own])
                 dist.all_reduce(total)
             losses.append(total.item() / len(x))
             divergence.append(max_divergence(params))

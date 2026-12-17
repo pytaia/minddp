@@ -14,7 +14,7 @@ from minddp import (
     train_distributed,
     train_single,
 )
-from minddp.train import make_model, sse
+from minddp import MODELS, accuracy, loss_sum, make_model
 
 CFG = Config(samples=200, features=5, batch_size=32, epochs=5, lr=0.1)
 
@@ -47,10 +47,11 @@ def test_ring_matches_all_reduce(world, numel, tmp_path):
     mp.spawn(_ring_worker, args=(world, (tmp_path / "init").as_uri(), numel), nprocs=world)
 
 
+@pytest.mark.parametrize("model", MODELS)
 @pytest.mark.parametrize("sync", ["allreduce", "ring"])
 @pytest.mark.parametrize("world", [1, 2, 3, 4])
-def test_distributed_matches_single(world, sync):
-    cfg = Config(**{**CFG.__dict__, "sync": sync})
+def test_distributed_matches_single(world, sync, model):
+    cfg = Config(**{**CFG.__dict__, "sync": sync, "model": model})
     ref, res = train_single(cfg), train_distributed(cfg, world)
     assert max(res["divergence"]) == 0
     assert compare(ref, res) < 1e-12
@@ -70,16 +71,19 @@ def test_converges_to_true_parameters():
     assert (state["bias"] - b).abs().max() < 0.01
 
 
-def test_manual_sgd_matches_torch_optim():
-    x, y, _, _ = make_dataset(CFG)
-    model = make_model(CFG, x.shape[1], "cpu")
-    opt = torch.optim.SGD(model.parameters(), lr=CFG.lr)
-    for epoch in range(CFG.epochs):
-        for idx in epoch_batches(CFG, len(x), epoch):
+@pytest.mark.parametrize("model", MODELS)
+def test_manual_sgd_matches_torch_optim(model):
+    cfg = Config(**{**CFG.__dict__, "model": model})
+    x, y, _, _ = make_dataset(cfg)
+    net = make_model(cfg, x.shape[1])
+    opt = torch.optim.SGD(net.parameters(), lr=cfg.lr)
+    for epoch in range(cfg.epochs):
+        for idx in epoch_batches(cfg, len(x), epoch):
             opt.zero_grad()
-            (sse(model, x[idx], y[idx]) / len(idx)).backward()
+            (loss_sum(cfg, net, x[idx], y[idx]) / len(idx)).backward()
             opt.step()
-    state = train_single(CFG)["state"]
+    state = train_single(cfg)["state"]
+    model = net
     assert all(torch.allclose(state[k], v) for k, v in model.state_dict().items())
 
 
@@ -113,19 +117,39 @@ def test_without_sync_ranks_diverge():
     assert compare(train_single(cfg), res) > 1e-3
 
 
-def test_loaded_dataset(tmp_path):
-    x, y, _, _ = make_dataset(CFG)
+@pytest.mark.parametrize("model", ["linear", "softmax"])
+def test_loaded_dataset(tmp_path, model):
+    base = Config(**{**CFG.__dict__, "model": model})
+    x, y, _, _ = make_dataset(base)
     path = tmp_path / "data.csv"
     save_dataset(path, x, y)
-    cfg = Config(**{**CFG.__dict__, "data": str(path), "samples": 0, "features": 0})
+    cfg = Config(**{**base.__dict__, "data": str(path), "samples": 0, "features": 0})
     ref = train_single(cfg)
-    assert compare(ref, train_single(CFG)) < 1e-12
+    assert compare(ref, train_single(base)) < 1e-12
     assert compare(ref, train_distributed(cfg, 3)) < 1e-12
 
 
-def test_unknown_sync_mode():
+@pytest.mark.parametrize("kwargs", [{"sync": "bogus"}, {"model": "bogus"}])
+def test_unknown_options(kwargs):
     with pytest.raises(ValueError):
-        Config(sync="bogus")
+        Config(**kwargs)
+
+
+@pytest.mark.parametrize("model", ["logistic", "softmax"])
+def test_classifiers_reach_high_accuracy(model):
+    cfg = Config(model=model)
+    x, y, _, _ = make_dataset(cfg)
+    assert accuracy(cfg, train_distributed(cfg, 2)["state"], x, y) > 0.95
+
+
+def test_mlp_fits_nonlinear_target(tmp_path):
+    cfg = Config(model="mlp")
+    x, y, _, _ = make_dataset(cfg)
+    save_dataset(tmp_path / "data.csv", x, y)
+    linear = train_single(Config(data=str(tmp_path / "data.csv")))["losses"][-1]
+    losses = train_distributed(cfg, 2)["losses"]
+    assert losses[-1] < 0.2 * y.var().item()
+    assert losses[-1] < 0.7 * linear
 
 
 def test_worker_error_is_raised(tmp_path):
